@@ -1,0 +1,212 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: test_notifications
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Cache pip dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Wait for services
+      run: |
+        sleep 10
+        # Test PostgreSQL connection
+        PGPASSWORD=postgres psql -h localhost -U postgres -d test_notifications -c "SELECT 1;"
+        # Test Redis connection
+        redis-cli -h localhost ping
+
+    - name: Run code formatting check (Black)
+      run: |
+        black --check --diff .
+
+    - name: Run import sorting check (isort)
+      run: |
+        isort --check-only --diff .
+
+    - name: Run linting (flake8)
+      run: |
+        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
+
+    - name: Run security check (bandit)
+      run: |
+        bandit -r . -f json -o bandit-report.json || true
+        bandit -r . --severity-level medium
+
+    - name: Run safety check
+      run: |
+        safety check --json --output safety-report.json || true
+        safety check
+
+    - name: Set up test environment
+      env:
+        DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_notifications
+        REDIS_URL: redis://localhost:6379/0
+        FLASK_ENV: testing
+      run: |
+        export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/test_notifications
+        export REDIS_URL=redis://localhost:6379/0
+        export FLASK_ENV=testing
+        python -c "
+        from app_new import create_app
+        from models import db
+        app = create_app('testing')
+        with app.app_context():
+            db.create_all()
+        print('Database tables created successfully')
+        "
+
+    - name: Run tests with coverage
+      env:
+        DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_notifications
+        REDIS_URL: redis://localhost:6379/0
+        FLASK_ENV: testing
+      run: |
+        pytest --cov=. --cov-report=xml --cov-report=html --cov-report=term-missing --cov-fail-under=80 -v
+
+    - name: Upload coverage reports
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./coverage.xml
+        flags: unittests
+        name: codecov-umbrella
+        fail_ci_if_error: false
+
+    - name: Upload test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: test-results
+        path: |
+          htmlcov/
+          coverage.xml
+          bandit-report.json
+          safety-report.json
+
+  build:
+    runs-on: ubuntu-latest
+    needs: test
+    
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Build Docker image
+      run: |
+        docker build -t naebak-notifications-service:${{ github.sha }} .
+
+    - name: Test Docker image
+      run: |
+        # Start the container
+        docker run -d --name test-container \
+          -e DATABASE_URL=sqlite:///test.db \
+          -e REDIS_URL=redis://localhost:6379 \
+          -e FLASK_ENV=testing \
+          -p 8080:8080 \
+          naebak-notifications-service:${{ github.sha }}
+        
+        # Wait for container to start
+        sleep 10
+        
+        # Test health endpoint
+        curl -f http://localhost:8080/health || exit 1
+        
+        # Stop container
+        docker stop test-container
+        docker rm test-container
+
+    - name: Save Docker image
+      if: github.ref == 'refs/heads/main'
+      run: |
+        docker save naebak-notifications-service:${{ github.sha }} | gzip > naebak-notifications-service.tar.gz
+
+    - name: Upload Docker image artifact
+      if: github.ref == 'refs/heads/main'
+      uses: actions/upload-artifact@v3
+      with:
+        name: docker-image
+        path: naebak-notifications-service.tar.gz
+        retention-days: 1
+
+  quality-gate:
+    runs-on: ubuntu-latest
+    needs: [test, build]
+    if: always()
+    
+    steps:
+    - name: Check test results
+      run: |
+        if [[ "${{ needs.test.result }}" != "success" ]]; then
+          echo "Tests failed!"
+          exit 1
+        fi
+        
+        if [[ "${{ needs.build.result }}" != "success" ]]; then
+          echo "Build failed!"
+          exit 1
+        fi
+        
+        echo "All quality checks passed! ✅"
+
+    - name: Quality gate summary
+      run: |
+        echo "## Quality Gate Results 📊" >> $GITHUB_STEP_SUMMARY
+        echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+        echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+        echo "| Tests | ${{ needs.test.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Build | ${{ needs.build.result == 'success' && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Overall | ${{ (needs.test.result == 'success' && needs.build.result == 'success') && '✅ Passed' || '❌ Failed' }} |" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,174 @@
+name: Deploy to Google Cloud Run
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+        - production
+        - staging
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  SERVICE_NAME: naebak-notifications-service
+  REGION: us-central1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: Configure Docker for GCR
+      run: |
+        gcloud auth configure-docker
+
+    - name: Build and push Docker image
+      run: |
+        # Build image
+        docker build -t gcr.io/$PROJECT_ID/$SERVICE_NAME:$GITHUB_SHA .
+        docker build -t gcr.io/$PROJECT_ID/$SERVICE_NAME:latest .
+        
+        # Push images
+        docker push gcr.io/$PROJECT_ID/$SERVICE_NAME:$GITHUB_SHA
+        docker push gcr.io/$PROJECT_ID/$SERVICE_NAME:latest
+
+    - name: Deploy to Cloud Run
+      run: |
+        gcloud run deploy $SERVICE_NAME \
+          --image gcr.io/$PROJECT_ID/$SERVICE_NAME:$GITHUB_SHA \
+          --platform managed \
+          --region $REGION \
+          --allow-unauthenticated \
+          --memory 1Gi \
+          --cpu 1 \
+          --min-instances 0 \
+          --max-instances 10 \
+          --concurrency 80 \
+          --timeout 300 \
+          --set-env-vars="FLASK_ENV=production" \
+          --set-env-vars="DATABASE_URL=${{ secrets.DATABASE_URL }}" \
+          --set-env-vars="REDIS_URL=${{ secrets.REDIS_URL }}" \
+          --set-env-vars="SECRET_KEY=${{ secrets.SECRET_KEY }}" \
+          --set-cloudsql-instances=${{ secrets.CLOUD_SQL_INSTANCE }} \
+          --labels="service=notifications,version=$GITHUB_SHA,environment=production"
+
+    - name: Get service URL
+      id: get-url
+      run: |
+        SERVICE_URL=$(gcloud run services describe $SERVICE_NAME --region=$REGION --format='value(status.url)')
+        echo "SERVICE_URL=$SERVICE_URL" >> $GITHUB_OUTPUT
+        echo "Service deployed at: $SERVICE_URL"
+
+    - name: Health check
+      run: |
+        # Wait for deployment to be ready
+        sleep 30
+        
+        # Health check
+        curl -f ${{ steps.get-url.outputs.SERVICE_URL }}/health || exit 1
+        echo "Health check passed! ✅"
+
+    - name: Run smoke tests
+      run: |
+        BASE_URL=${{ steps.get-url.outputs.SERVICE_URL }}
+        
+        # Test service info endpoint
+        curl -f "$BASE_URL/" || exit 1
+        
+        # Test metrics endpoint
+        curl -f "$BASE_URL/metrics" || exit 1
+        
+        # Test API endpoints
+        curl -f "$BASE_URL/api/v1/notifications" || exit 1
+        
+        echo "Smoke tests passed! ✅"
+
+    - name: Update traffic allocation
+      if: github.ref == 'refs/heads/main'
+      run: |
+        # Gradually shift traffic to new revision
+        gcloud run services update-traffic $SERVICE_NAME \
+          --region=$REGION \
+          --to-latest=100
+
+    - name: Deployment summary
+      run: |
+        echo "## Deployment Summary 🚀" >> $GITHUB_STEP_SUMMARY
+        echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
+        echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+        echo "| Service | $SERVICE_NAME |" >> $GITHUB_STEP_SUMMARY
+        echo "| Region | $REGION |" >> $GITHUB_STEP_SUMMARY
+        echo "| Image | gcr.io/$PROJECT_ID/$SERVICE_NAME:$GITHUB_SHA |" >> $GITHUB_STEP_SUMMARY
+        echo "| URL | ${{ steps.get-url.outputs.SERVICE_URL }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Status | ✅ Deployed Successfully |" >> $GITHUB_STEP_SUMMARY
+
+    - name: Notify on failure
+      if: failure()
+      run: |
+        echo "## Deployment Failed ❌" >> $GITHUB_STEP_SUMMARY
+        echo "The deployment to Google Cloud Run failed. Please check the logs for details." >> $GITHUB_STEP_SUMMARY
+
+  rollback:
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: failure()
+    
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: Rollback to previous revision
+      run: |
+        # Get previous revision
+        PREVIOUS_REVISION=$(gcloud run revisions list \
+          --service=$SERVICE_NAME \
+          --region=$REGION \
+          --limit=2 \
+          --format="value(metadata.name)" | tail -n 1)
+        
+        if [ ! -z "$PREVIOUS_REVISION" ]; then
+          echo "Rolling back to revision: $PREVIOUS_REVISION"
+          
+          gcloud run services update-traffic $SERVICE_NAME \
+            --region=$REGION \
+            --to-revisions="$PREVIOUS_REVISION=100"
+          
+          echo "Rollback completed! ✅"
+        else
+          echo "No previous revision found for rollback"
+        fi
+
+    - name: Rollback summary
+      run: |
+        echo "## Rollback Summary 🔄" >> $GITHUB_STEP_SUMMARY
+        echo "Due to deployment failure, the service has been rolled back to the previous stable revision." >> $GITHUB_STEP_SUMMARY
