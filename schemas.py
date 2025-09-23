@@ -208,6 +208,7 @@ notifications_schema = NotificationSchema(many=True)
 notification_update_schema = NotificationUpdateSchema()
 notification_query_schema = NotificationQuerySchema()
 notification_template_schema = NotificationTemplateSchema()
+template_schema = NotificationTemplateSchema()  # Alias for compatibility
 notification_templates_schema = NotificationTemplateSchema(many=True)
 notification_template_render_schema = NotificationTemplateRenderSchema()
 notification_stats_schema = NotificationStatsSchema()

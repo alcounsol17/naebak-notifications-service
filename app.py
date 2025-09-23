@@ -13,6 +13,7 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
+from flask_restx import Api
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     Counter,
@@ -85,6 +86,16 @@ def create_app(config_name=None):
     except redis.ConnectionError:
         logger.error("Failed to connect to Redis")
         app.redis = None
+
+    # Flask-RESTX API Documentation
+    api = Api(
+        app,
+        version='2.0.0',
+        title='خدمة الإشعارات - نائبك',
+        description='خدمة مصغرة شاملة لإدارة الإشعارات في منصة نائبك',
+        doc='/docs/',
+        prefix='/docs-api'  # استخدام prefix منفصل للتوثيق فقط
+    )
 
     # Logging configuration
     structlog.configure(
